@@ -47,6 +47,16 @@ from inspect_robots.types import Action, ActionChunk, Observation, Termination
 _DISPLACEMENT_MODES = frozenset({"eef_delta_pos", "eef_delta_pose", "joint_delta"})
 _POSE_MODES = frozenset({"eef_abs_pose", "eef_delta_pose"})
 _SAFE_ROT = frozenset({"none", "rot6d"})
+#: Small rotation increments split evenly per step, so displacements also accept these.
+_SAFE_DISPLACEMENT_ROT = _SAFE_ROT | {"axis_angle", "euler_xyz"}
+
+#: The action and measured-state layout ``agent_eef_target`` drives.
+_EEF_TARGET_LABELS = ("x", "y", "z", "rx", "ry", "rz", "gripper")
+_EEF_TARGET_STATE = {"eef_state": (7,), "eef_quat_wxyz": (4,)}
+_EEF_QUATERNION_KEYS = ("qw", "qx", "qy", "qz")
+_EEF_TARGET_KEYS = ("x", "y", "z", *_EEF_QUATERNION_KEYS, "gripper")
+_EEF_GRIPPER_RANGE = (0.0, 100.0)
+_UNIT_QUATERNION_TOLERANCE = 1e-3
 
 _FALLBACK_HZ = 10.0
 _MAX_DURATION_S = 10.0
@@ -64,6 +74,14 @@ _HINDSIGHT_DESCRIPTION = (
     "behavior, metric scale), written as advice to a future agent attempting the same "
     "task. Say 'none' if nothing qualifies."
 )
+# An operator-facing status caption. Wording that asks the model to explain why it
+# chose the motion reads as a request for its hidden reasoning, which some models
+# refuse on every call.
+_MOVE_NOTE_DESCRIPTION = (
+    "Brief operator update. Describe the relevant visible scene or measured robot state "
+    "and the intended effect of this motion, in one or two short sentences."
+)
+_MOVE_NOTE_ERROR = "note is required: describe the observation and intended motion"
 
 #: A motion hook over the exact clipped absolute waypoints for one move call.
 #:
@@ -199,6 +217,9 @@ class ControlTools:
         low: npt.NDArray[np.float64],
         high: npt.NDArray[np.float64],
         step_limits: npt.NDArray[np.float64],
+        max_chunk_steps: int | None = None,
+        eef_target: bool = False,
+        translation_norm_limit: float | None = None,
         pose: bool = False,
         images: str = "always",
         cameras: tuple[str, ...] = (),
@@ -213,7 +234,22 @@ class ControlTools:
         self._hz = control_hz
         self._resolved_hz = control_hz if control_hz is not None else _FALLBACK_HZ
         self._max_steps = math.ceil(_MAX_DURATION_S * self._resolved_hz)
-        if pose:
+        #: Set only when the embodiment's observation interval is the tighter cap.
+        self._chunk_cap: int | None = None
+        self._max_chunk_steps = max_chunk_steps
+        if max_chunk_steps is not None:
+            if max_chunk_steps < self._max_steps:
+                self._chunk_cap = max_chunk_steps
+                self._max_steps = max_chunk_steps
+            bounds_text += (
+                f" At most {max_chunk_steps} control steps per call; "
+                "observe the result before requesting another segment."
+            )
+        self._eef_target = eef_target
+        self._translation_norm_limit = translation_norm_limit
+        if eef_target:
+            self._move_tool = "move_eef"
+        elif pose:
             # Cartesian surfaces get a Cartesian name; the LLM should think in
             # workspace terms, not joints.
             self._move_tool = "move_to" if absolute else "move_by"
@@ -357,6 +393,13 @@ class ControlTools:
         """The control rate motions are timed at (the fallback when the embodiment names none)."""
         return self._resolved_hz
 
+    @property
+    def _sleep_max_s(self) -> float:
+        """The longest ``sleep``: the general limit, or the embodiment's chunk cap if shorter."""
+        if self._max_chunk_steps is None:
+            return _SLEEP_MAX_S
+        return min(_SLEEP_MAX_S, self._max_chunk_steps / self._resolved_hz)
+
     def hold_steps(self, seconds: float) -> int:
         """Steps a stationary hold of ``seconds`` takes at the resolved control rate, at least 1."""
         return max(1, round(seconds * self._resolved_hz))
@@ -392,8 +435,14 @@ class ControlTools:
     @property
     def library(self) -> ToolLibrary:
         """The control tools: the move tool, ``sleep``, and ``take_pic`` for on-demand images."""
+        if self._eef_target:
+            move = Tool(
+                self._move_tool, self._eef_target_schema(), self._move_eef_target, CONTROL, order=0
+            )
+        else:
+            move = Tool(self._move_tool, self._move_schema(), self._move, CONTROL, order=0)
         tools = [
-            Tool(self._move_tool, self._move_schema(), self._move, CONTROL, order=0),
+            move,
             Tool("sleep", self._sleep_schema(), self._sleep, CONTROL, order=20),
         ]
         if self._images == "on_demand":
@@ -447,6 +496,16 @@ class ControlTools:
                 "into steps that fit the per-action bounds and the result reports its "
                 "step count. Unnamed dimensions do not move. " + self._bounds_text
             )
+            if self._pose:
+                move_description += (
+                    " Cartesian translation uses meters; rotation increments use radians "
+                    "in the embodiment's declared frame."
+                )
+                if self._translation_norm_limit is not None:
+                    move_description += (
+                        " Each step's total translation is at most "
+                        f"{self._translation_norm_limit:g} meters."
+                    )
             values_key = "deltas"
         move = {
             "type": "function",
@@ -465,15 +524,7 @@ class ControlTools:
                         },
                         "note": {
                             "type": "string",
-                            "description": (
-                                # An operator-facing status caption. Wording that asks the model
-                                # to explain why it chose the motion reads as a request for its
-                                # hidden reasoning, which some models refuse on every call.
-                                "One or two plain sentences for the human operator watching "
-                                "the robot: describe the scene as it currently looks (images, "
-                                "if any, and state) and state the goal of this motion. Shown "
-                                "live and in the saved transcript."
-                            ),
+                            "description": _MOVE_NOTE_DESCRIPTION,
                         },
                     },
                     "required": [values_key, "note"],
@@ -481,6 +532,59 @@ class ControlTools:
             },
         }
         return move
+
+    def _eef_target_schema(self) -> dict[str, Any]:
+        description = (
+            "Move to an absolute end-effector target in the robot base frame. "
+            "targets may give any of x, y, z in meters, a complete unit quaternion "
+            "qw, qx, qy, qz, and/or an absolute gripper target in 0..100. "
+            "Omitted coordinates and orientation hold their exact measured values; "
+            "omit the quaternion when keeping the current orientation. "
+            "Choose a minimum number of control steps; the trajectory automatically "
+            "uses more steps when needed to reach the full target within the per-step "
+            "bounds. Observe the measured result after the trajectory. "
+        )
+        if self._translation_norm_limit is not None:
+            description += (
+                "Each step's TOTAL 3D translation length, sqrt(dx^2+dy^2+dz^2), "
+                f"must be at most {self._translation_norm_limit:g} meters. "
+            )
+        description += (
+            "Per-axis, rotation, and gripper bounds also apply. Targets requiring "
+            "more than the allowed trajectory length are rejected without partial "
+            "execution. Unreachable poses are rejected by IK. " + self._bounds_text
+        )
+        return {
+            "type": "function",
+            "function": {
+                "name": self._move_tool,
+                "description": description,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "targets": {
+                            "type": "object",
+                            "description": (
+                                "Absolute EEF targets. Any omitted coordinate or orientation "
+                                "holds its exact measured value. To change orientation, give "
+                                "all of qw,qx,qy,qz. Valid names: " + ", ".join(_EEF_TARGET_KEYS)
+                            ),
+                        },
+                        "note": {"type": "string", "description": _MOVE_NOTE_DESCRIPTION},
+                        "steps": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": self._max_steps,
+                            "description": (
+                                "Minimum number of control steps; automatically increased "
+                                "to reach the full target."
+                            ),
+                        },
+                    },
+                    "required": ["targets", "note", "steps"],
+                },
+            },
+        }
 
     def _take_pic_schema(self) -> dict[str, Any]:
         return {
@@ -506,10 +610,8 @@ class ControlTools:
                         "note": {
                             "type": "string",
                             "description": (
-                                "What you need to inspect and why seeing a camera "
-                                "frame is necessary before the next decision. The "
-                                "user reads these notes live and in the saved "
-                                "transcript."
+                                "Brief operator update naming the object, area, or robot state "
+                                "to inspect in the requested camera image."
                             ),
                         },
                     },
@@ -525,7 +627,7 @@ class ControlTools:
                 "name": "sleep",
                 "description": (
                     "Hold every setpoint exactly where it is for `seconds` (at most "
-                    f"{_SLEEP_MAX_S:g}) and do nothing else. Sleeping spends environment "
+                    f"{self._sleep_max_s:g}) and do nothing else. Sleeping spends environment "
                     "steps and wall-clock time, not LLM calls. Use it to let hot motors "
                     "cool after moving the arm to a resting pose, or to let the scene "
                     "settle."
@@ -582,7 +684,7 @@ class ControlTools:
         call_note = arguments.get("note")
         if not isinstance(call_note, str) or not call_note.strip():
             return ToolResult(
-                error="note is required: describe what you observe and why you chose this capture"
+                error="note is required: name the object, area, or robot state to inspect"
             )
 
         requested = arguments.get("cameras")
@@ -628,7 +730,7 @@ class ControlTools:
             or seconds <= 0
         ):
             return ToolResult(error="seconds must be a positive number")
-        seconds = min(float(seconds), _SLEEP_MAX_S)
+        seconds = min(float(seconds), self._sleep_max_s)
         if self._absolute:
             self._settle(observation)
             held = self._held_target
@@ -660,9 +762,7 @@ class ControlTools:
 
         call_note = arguments.get("note")
         if not isinstance(call_note, str) or not call_note.strip():
-            return ToolResult(
-                error=("note is required: describe what you observe and why you chose this motion")
-            )
+            return ToolResult(error=_MOVE_NOTE_ERROR)
 
         values_key = "targets" if self._absolute else "deltas"
         values = arguments.get(values_key)
@@ -694,6 +794,73 @@ class ControlTools:
             assert current is not None
             return self._move_absolute(values, vector, named_indices, current, observation)
         return self._move_displacement(vector, named_indices)
+
+    def _move_eef_target(self, arguments: dict[str, Any], observation: Observation) -> ToolResult:
+        """Split a full absolute EEF target into bounded base-frame displacements.
+
+        Omitted coordinates hold their measured values. ``steps`` is a minimum:
+        the motion takes as many steps as the per-step bounds need, and a target
+        that needs more than the cap is refused whole, never played in part.
+        """
+        state = np.asarray(observation.state.get("eef_state"), dtype=np.float64)
+        measured = np.asarray(observation.state.get("eef_quat_wxyz"), dtype=np.float64)
+        if (
+            state.shape != (7,)
+            or measured.shape != (4,)
+            or not bool(np.all(np.isfinite(state)) and np.all(np.isfinite(measured)))
+            or abs(float(np.linalg.norm(measured)) - 1.0) > _UNIT_QUATERNION_TOLERANCE
+        ):
+            raise ValueError("EEF target control needs a finite measured pose and unit quaternion")
+        note = arguments.get("note")
+        if not isinstance(note, str) or not note.strip():
+            return ToolResult(error=_MOVE_NOTE_ERROR)
+        steps = arguments.get("steps")
+        if (
+            isinstance(steps, bool)
+            or not isinstance(steps, int)
+            or not 1 <= steps <= self._max_steps
+        ):
+            return ToolResult(error=f"steps must be an integer from 1 to {self._max_steps}")
+        parsed = _eef_target_values(arguments.get("targets"))
+        if isinstance(parsed, str):
+            return ToolResult(error=parsed)
+
+        position = np.array([parsed.get(name, state[i]) for i, name in enumerate(("x", "y", "z"))])
+        rotation = np.zeros(3)
+        if "qw" in parsed:
+            target = np.array([parsed[name] for name in _EEF_QUATERNION_KEYS])
+            norm = float(np.linalg.norm(target))
+            if abs(norm - 1.0) > _UNIT_QUATERNION_TOLERANCE:
+                return ToolResult(error="qw,qx,qy,qz must be a unit quaternion in wxyz order")
+            rotation = _base_frame_rotation(measured, target / norm)
+        gripper = parsed.get("gripper", float(state[6]))
+        low, high = _EEF_GRIPPER_RANGE
+        if not low <= gripper <= high:
+            return ToolResult(error=f"gripper target must be within {low:g}..{high:g}")
+
+        displacement = np.r_[position - state[:3], rotation, gripper - state[6]]
+        ratios: list[float] = []
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            for index, value in enumerate(displacement):
+                if value == 0:
+                    continue
+                limit = self._positive_limits[index] if value > 0 else self._negative_limits[index]
+                ratios.append(float(np.divide(np.abs(value), limit)))
+            if self._translation_norm_limit is not None:
+                ratios.append(
+                    float(np.linalg.norm(displacement[:3]) / self._translation_norm_limit)
+                )
+            headed_ratio = float(np.divide(max(ratios, default=0.0), 1.0 - _RELATIVE_HEADROOM))
+        if not math.isfinite(headed_ratio) or headed_ratio > self._max_steps:
+            return ToolResult(
+                error=(
+                    f"full EEF target exceeds the {self._max_steps}-step trajectory limit; "
+                    "no partial motion was executed"
+                )
+            )
+        steps = max(steps, math.ceil(headed_ratio))
+        per_step = displacement / steps
+        return self._success([Action(data=per_step.copy()) for _ in range(steps)], steps)
 
     def _move_absolute(
         self,
@@ -782,6 +949,8 @@ class ControlTools:
                         error=f"dimension {self._labels[index]} cannot move in that direction"
                     )
                 ratios.append(float(np.divide(np.abs(value), limit)))
+            if self._translation_norm_limit is not None:
+                ratios.append(float(np.linalg.norm(vector[:3]) / self._translation_norm_limit))
             ratio = max(ratios, default=0.0)
             headed_ratio = np.divide(ratio, 1.0 - _RELATIVE_HEADROOM)
         if headed_ratio > self._max_steps:
@@ -802,6 +971,13 @@ class ControlTools:
         return self._success(actions, steps)
 
     def _cap_error(self) -> ToolResult:
+        if self._chunk_cap is not None:
+            return ToolResult(
+                error=(
+                    f"requested motion exceeds this embodiment's {self._chunk_cap}-step "
+                    "observation interval; split the move into smaller motions"
+                )
+            )
         return ToolResult(
             error=(
                 f"requested motion exceeds the {_MAX_DURATION_S:g}s playout cap; "
@@ -827,6 +1003,48 @@ class ControlTools:
             note=note,
             target=target,
         )
+
+
+def _eef_target_values(values: object) -> dict[str, float] | str:
+    """Validate ``move_eef`` targets: finite named numbers, or the error to show the model."""
+    if not isinstance(values, dict) or not values:
+        return "targets must be a non-empty object of EEF coordinates, quaternion, or gripper"
+    unknown = [name for name in values if name not in _EEF_TARGET_KEYS]
+    if unknown:
+        return f"targets contain unknown keys {unknown}"
+    if 0 < sum(name in values for name in _EEF_QUATERNION_KEYS) < len(_EEF_QUATERNION_KEYS):
+        return "specify all of qw,qx,qy,qz to change orientation, or omit all four to hold it"
+    parsed: dict[str, float] = {}
+    for name, raw in values.items():
+        error = f"target {name} must be a finite number"
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return error
+        try:
+            # Arbitrary-precision JSON integers overflow float().
+            parsed[name] = float(raw)
+        except OverflowError:
+            return error
+        if not math.isfinite(parsed[name]):
+            return error
+    return parsed
+
+
+def _base_frame_rotation(
+    measured: npt.NDArray[np.float64], target: npt.NDArray[np.float64]
+) -> npt.NDArray[np.float64]:
+    """The shortest base-frame axis-angle taking ``measured`` to ``target`` (unit wxyz)."""
+    # target * inverse(measured)
+    target_w, target_xyz = target[0], target[1:]
+    inverse_w, inverse_xyz = measured[0], -measured[1:]
+    relative_w = float(target_w * inverse_w - np.dot(target_xyz, inverse_xyz))
+    relative_xyz = (
+        target_w * inverse_xyz + inverse_w * target_xyz + np.cross(target_xyz, inverse_xyz)
+    )
+    if relative_w < 0:
+        relative_w, relative_xyz = -relative_w, -relative_xyz
+    sin_half = float(np.linalg.norm(relative_xyz))
+    scale = 2.0 if sin_half < 1e-8 else 2.0 * math.atan2(sin_half, relative_w) / sin_half
+    return np.asarray(scale * relative_xyz, dtype=np.float64)
 
 
 def control_tools(
@@ -857,10 +1075,11 @@ def control_tools(
             "tell absolute targets from displacements"
         )
     mode = semantics.control_mode
-    if mode in _POSE_MODES and semantics.rotation_repr not in _SAFE_ROT:
+    safe_rot = _SAFE_DISPLACEMENT_ROT if mode in _DISPLACEMENT_MODES else _SAFE_ROT
+    if mode in _POSE_MODES and semantics.rotation_repr not in safe_rot:
         raise ToolError(
             f"rotation_repr {semantics.rotation_repr!r} cannot be driven per-dimension; "
-            f"only {sorted(_SAFE_ROT)} are supported"
+            f"only {sorted(safe_rot)} are supported for {mode}"
         )
     if mode not in ABSOLUTE_CONTROL_MODES | _DISPLACEMENT_MODES:
         raise ToolError(f"control_mode {mode!r} is not supported by the agent policy yet")
@@ -965,6 +1184,22 @@ def control_tools(
 
     authored_labels = semantics.dim_labels
     labels = authored_labels or tuple(str(i) for i in range(dim))
+    if semantics.agent_eef_target:
+        declared_state = {f.key: f.shape for f in state_spec.fields} if state_spec else {}
+        if labels != _EEF_TARGET_LABELS or any(
+            declared_state.get(key) != shape for key, shape in _EEF_TARGET_STATE.items()
+        ):
+            raise ToolError(
+                "agent_eef_target needs seven labeled EEF deltas "
+                f"({', '.join(_EEF_TARGET_LABELS)}) and measured eef_state and eef_quat_wxyz"
+            )
+    translation_norm_limit: float | None = None
+    if mode == "eef_delta_pose" and labels[:3] == ("x", "y", "z"):
+        # A controller limits the length of a translation step, which per-axis
+        # bounds alone let a diagonal exceed by sqrt(3).
+        smallest = float(np.min(np.minimum(high64[:3], -low64[:3])))
+        if smallest > 0:
+            translation_norm_limit = smallest
     state_labels: tuple[str, tuple[str, ...]] | None = None
     if authored_labels is not None:
         if state_key is not None:
@@ -973,7 +1208,11 @@ def control_tools(
             candidates = [
                 field.key
                 for field in state_spec.fields
-                if field.shape == (dim,) and field.key in CANONICAL_STATE_UNITS
+                if field.shape == (dim,)
+                and (
+                    field.key in CANONICAL_STATE_UNITS
+                    or (mode.startswith("eef_") and field.key.startswith("eef_"))
+                )
             ]
             if len(candidates) == 1:
                 state_labels = (candidates[0], authored_labels)
@@ -993,6 +1232,9 @@ def control_tools(
         low=low64,
         high=high64,
         step_limits=step_limits,
+        max_chunk_steps=semantics.max_chunk_steps,
+        eef_target=semantics.agent_eef_target,
+        translation_norm_limit=translation_norm_limit,
         pose=mode in _POSE_MODES,
         images=images,
         cameras=tuple(camera.name for camera in observation_space.cameras),

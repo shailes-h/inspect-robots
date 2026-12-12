@@ -195,6 +195,16 @@ def test_action_semantics_max_step_round_trips_with_value_semantics() -> None:
     assert sem != different
 
 
+def test_action_semantics_validates_agent_eef_target_and_chunk_cap() -> None:
+    sem = ActionSemantics("eef_delta_pose", max_chunk_steps=6, agent_eef_target=True)
+    assert (sem.max_chunk_steps, sem.agent_eef_target) == (6, True)
+    with pytest.raises(ValueError, match="agent_eef_target requires eef_delta_pose"):
+        ActionSemantics("eef_abs_pose", agent_eef_target=True)
+    for cap in (0, -1, True, 1.5):
+        with pytest.raises(ValueError, match="max_chunk_steps must be a positive integer"):
+            ActionSemantics("joint_pos", max_chunk_steps=cap)  # type: ignore[arg-type]
+
+
 def test_box_validates_max_step_length() -> None:
     semantics = ActionSemantics(control_mode="joint_pos", max_step=(0.1,))
     with pytest.raises(ValueError, match=r"max_step has 1 entries.*2 dimensions"):

@@ -37,7 +37,7 @@ _ARM_LABELS = tuple(
     for part in (*[f"j{i}" for i in range(6)], "gripper")
 )
 _DEFAULT_MOVE_NOTE = "The robot state is visible, so I chose this motion to make progress."
-_NOTE_ERROR = "note is required: describe what you observe and why you chose this motion"
+_NOTE_ERROR = "note is required: describe the observation and intended motion"
 
 
 @dataclass(frozen=True)
@@ -646,9 +646,8 @@ def test_schemas_match_control_mode_and_remove_duration() -> None:
     assert absolute_parameters[0]["properties"]["note"] == {
         "type": "string",
         "description": (
-            "One or two plain sentences for the human operator watching the robot: describe the "
-            "scene as it currently looks (images, if any, and state) and state the goal of this "
-            "motion. Shown live and in the saved transcript."
+            "Brief operator update. Describe the relevant visible scene or measured robot state "
+            "and the intended effect of this motion, in one or two short sentences."
         ),
     }
     assert "note" not in absolute_parameters[1]["properties"]
@@ -1859,3 +1858,238 @@ def test_replanning_mid_move_never_jumps_past_the_tool_speed_cap(replan_interval
     path = np.vstack([[0.0, 0.2], *world.played])
     # The tool paces at about 1% of range per step; a stale setpoint jumped ~0.8.
     assert float(np.abs(np.diff(path, axis=0)).max()) <= 0.0101
+
+
+# --- EEF target control (agent_eef_target) ------------------------------------------
+
+_EEF_LABELS = ("x", "y", "z", "rx", "ry", "rz", "gripper")
+_EEF_STATE = np.array([0.2, 0.0, 0.1, 0.0, 0.0, 0.0, 50.0])
+_IDENTITY_QUATERNION = np.array([1.0, 0.0, 0.0, 0.0])
+
+
+def _eef_space(*, max_chunk_steps: int | None = 30, target: bool = True) -> Box:
+    limits = np.array([0.01] * 3 + [0.1] * 3 + [10.0])
+    return Box(
+        shape=(7,),
+        low=-limits,
+        high=limits,
+        semantics=ActionSemantics(
+            "eef_delta_pose",
+            rotation_repr="axis_angle",
+            gripper="continuous",
+            dim_labels=_EEF_LABELS,
+            max_chunk_steps=max_chunk_steps,
+            agent_eef_target=target,
+        ),
+    )
+
+
+def _eef_obs_space() -> ObservationSpace:
+    return ObservationSpace(
+        state=StateSpec(
+            fields=(
+                StateField(key="joint_pos", shape=(6,)),
+                StateField(key="eef_state", shape=(7,)),
+                StateField(key="eef_quat_wxyz", shape=(4,)),
+            )
+        )
+    )
+
+
+def _eef_obs(
+    state: npt.NDArray[np.float64] = _EEF_STATE,
+    quaternion: npt.NDArray[np.float64] = _IDENTITY_QUATERNION,
+) -> Observation:
+    return Observation(state={"eef_state": state, "eef_quat_wxyz": quaternion})
+
+
+def _eef_toolset(**kwargs: Any) -> _Tools:
+    return build_toolset(_eef_space(**kwargs), _eef_obs_space(), control_hz=30.0)
+
+
+def _move_eef(targets: object, *, steps: object = 1, **arguments: object) -> ToolCall:
+    call = {"targets": targets, "steps": steps, "note": _DEFAULT_MOVE_NOTE, **arguments}
+    return _call("move_eef", **call)
+
+
+def _total(result: ToolResult) -> npt.NDArray[np.float64]:
+    assert result.error is None and result.chunk is not None
+    total: npt.NDArray[np.float64] = np.sum(
+        [action.data for action in result.chunk.actions], axis=0
+    )
+    return total
+
+
+def test_eef_target_schema_names_the_target_tool_and_chunk_cap() -> None:
+    toolset = _eef_toolset()
+    names = [schema["function"]["name"] for schema in toolset.schemas()]
+    assert names == ["move_eef", "done", "give_up", "sleep"]
+    move = toolset.schemas()[0]["function"]
+    assert move["parameters"]["required"] == ["targets", "note", "steps"]
+    assert move["parameters"]["properties"]["steps"]["maximum"] == 30
+    assert (
+        "x, y, z, qw, qx, qy, qz, gripper"
+        in (move["parameters"]["properties"]["targets"]["description"])
+    )
+    assert "must be at most 0.01 meters" in move["description"]
+    assert "At most 30 control steps per call" in move["description"]
+    assert toolset.state_labels() == ("eef_state", _EEF_LABELS)
+
+
+def test_eef_target_reaches_the_full_pose_within_per_step_bounds() -> None:
+    # 90 degrees about base z, from a measured 90 degrees about base x.
+    half = np.sqrt(0.5)
+    measured = np.array([half, half, 0.0, 0.0])
+    # (z-rotation) * (x-rotation)
+    target = np.array([half * half, half * half, half * half, half * half])
+    result = _eef_toolset().execute(
+        _move_eef(
+            {
+                "x": 0.25,
+                "gripper": 80,
+                **dict(zip(("qw", "qx", "qy", "qz"), target.tolist(), strict=True)),
+            }
+        ),
+        _eef_obs(quaternion=measured),
+    )
+    np.testing.assert_allclose(_total(result), [0.05, 0, 0, 0, 0, np.pi / 2, 30.0], atol=1e-9)
+    assert result.chunk is not None
+    assert len(result.chunk.actions) == 16  # rotation is slowest: (pi / 2) / 0.1
+    limits = np.array([0.01] * 3 + [0.1] * 3 + [10.0])
+    assert all(np.all(np.abs(action.data) <= limits) for action in result.chunk.actions)
+
+
+def test_eef_target_quaternion_sign_does_not_change_the_rotation() -> None:
+    angle = 0.2
+    target = np.array([np.cos(angle / 2), 0.0, np.sin(angle / 2), 0.0])
+    for sign in (1.0, -1.0):
+        values = dict(zip(("qw", "qx", "qy", "qz"), (sign * target).tolist(), strict=True))
+        result = _eef_toolset().execute(_move_eef(values), _eef_obs())
+        np.testing.assert_allclose(_total(result)[3:6], [0, angle, 0], atol=1e-9)
+
+
+def test_eef_target_holds_the_measured_pose_for_the_requested_steps() -> None:
+    result = _eef_toolset().execute(
+        _move_eef({"x": 0.2, "qw": 1, "qx": 0, "qy": 0, "qz": 0}, steps=5), _eef_obs()
+    )
+    assert result.chunk is not None and len(result.chunk.actions) == 5
+    np.testing.assert_array_equal(_total(result), np.zeros(7))
+
+
+def test_eef_target_limits_the_translation_length_not_only_each_axis() -> None:
+    result = _eef_toolset().execute(_move_eef({"x": 0.21, "y": 0.01, "z": 0.11}), _eef_obs())
+    assert result.chunk is not None
+    assert len(result.chunk.actions) == 2  # sqrt(3) * 0.01 over a 0.01 limit
+    assert all(np.linalg.norm(action.data[:3]) <= 0.01 for action in result.chunk.actions)
+
+
+def test_eef_target_without_translation_bounds_has_no_length_limit() -> None:
+    space = _eef_space()
+    assert space.low is not None and space.high is not None
+    low, high = space.low.copy(), space.high.copy()
+    low[2] = high[2] = 0.0
+    toolset = build_toolset(
+        Box(shape=(7,), low=low, high=high, semantics=space.semantics),
+        _eef_obs_space(),
+        control_hz=30.0,
+    )
+    assert "TOTAL 3D translation" not in toolset.schemas()[0]["function"]["description"]
+    assert _total(toolset.execute(_move_eef({"x": 0.21}), _eef_obs()))[0] == pytest.approx(0.01)
+    pinned = toolset.execute(_move_eef({"z": 0.2}), _eef_obs())
+    assert pinned.error is not None and "no partial motion" in pinned.error
+
+
+def test_eef_target_beyond_the_chunk_cap_is_refused_whole() -> None:
+    result = _eef_toolset().execute(_move_eef({"x": 0.9}), _eef_obs())
+    assert result.chunk is None
+    assert result.error == (
+        "full EEF target exceeds the 30-step trajectory limit; no partial motion was executed"
+    )
+
+
+@pytest.mark.parametrize(
+    ("call", "message"),
+    [
+        (_move_eef({"x": 0.2}, note=" "), _NOTE_ERROR),
+        (_move_eef({"x": 0.2}, steps=0), "steps must be an integer from 1 to 30"),
+        (_move_eef({"x": 0.2}, steps=31), "steps must be an integer from 1 to 30"),
+        (_move_eef({"x": 0.2}, steps=True), "steps must be an integer from 1 to 30"),
+        (_move_eef({"x": 0.2}, steps=1.5), "steps must be an integer from 1 to 30"),
+        (_move_eef({}), "targets must be a non-empty object"),
+        (_move_eef([1]), "targets must be a non-empty object"),
+        (_move_eef({"yaw": 1}), "targets contain unknown keys ['yaw']"),
+        (_move_eef({"qw": 1}), "specify all of qw,qx,qy,qz"),
+        (_move_eef({"x": True}), "target x must be a finite number"),
+        (_move_eef({"x": "0.2"}), "target x must be a finite number"),
+        (_move_eef({"x": 10**400}), "target x must be a finite number"),
+        (_move_eef({"x": float("inf")}), "target x must be a finite number"),
+        (_move_eef({"qw": 2, "qx": 0, "qy": 0, "qz": 0}), "must be a unit quaternion"),
+        (_move_eef({"gripper": 101}), "gripper target must be within 0..100"),
+    ],
+)
+def test_eef_target_rejects_malformed_calls(call: ToolCall, message: str) -> None:
+    result = _eef_toolset().execute(call, _eef_obs())
+    assert result.chunk is None
+    assert result.error is not None and message in result.error
+
+
+@pytest.mark.parametrize(
+    "observation",
+    [
+        Observation(),
+        _eef_obs(state=np.full(7, np.nan)),
+        _eef_obs(quaternion=np.array([2.0, 0.0, 0.0, 0.0])),
+    ],
+)
+def test_eef_target_raises_on_a_broken_measured_pose(observation: Observation) -> None:
+    with pytest.raises(ValueError, match="finite measured pose"):
+        _eef_toolset().execute(_move_eef({"x": 0.2}), observation)
+
+
+def test_eef_target_needs_its_action_labels_and_measured_pose() -> None:
+    with pytest.raises(ToolError, match="agent_eef_target"):
+        build_toolset(_eef_space(), ObservationSpace(), control_hz=30.0)
+    partial = ObservationSpace(state=StateSpec(fields=(StateField("eef_state", (7,)),)))
+    with pytest.raises(ToolError, match="agent_eef_target"):
+        build_toolset(_eef_space(), partial, control_hz=30.0)
+
+
+def test_axis_angle_displacements_drive_move_by_with_labeled_eef_state() -> None:
+    toolset = _eef_toolset(target=False, max_chunk_steps=None)
+    move = toolset.schemas()[0]["function"]
+    assert move["name"] == "move_by"
+    assert "rotation increments use radians" in move["description"]
+    assert "total translation is at most 0.01 meters" in move["description"]
+    assert toolset.state_labels() == ("eef_state", _EEF_LABELS)
+    result = toolset.execute(_call("move_by", deltas={"z": 0.02, "rz": 0.1}), _eef_obs())
+    np.testing.assert_allclose(_total(result), [0, 0, 0.02, 0, 0, 0.1, 0])
+    diagonal = toolset.execute(_call("move_by", deltas={"x": 0.01, "y": 0.01}), _eef_obs())
+    assert diagonal.chunk is not None and len(diagonal.chunk.actions) == 2
+
+
+def test_absolute_euler_pose_is_still_rejected() -> None:
+    pose = Box(
+        shape=(6,),
+        low=-np.ones(6),
+        high=np.ones(6),
+        semantics=ActionSemantics("eef_abs_pose", rotation_repr="euler_xyz"),
+    )
+    with pytest.raises(ToolError, match="rotation_repr"):
+        build_toolset(pose, ObservationSpace(), control_hz=10.0)
+
+
+def test_max_chunk_steps_caps_moves_and_sleep() -> None:
+    toolset = _eef_toolset(target=False, max_chunk_steps=15)
+    too_far = toolset.execute(_call("move_by", deltas={"x": 0.2}), _eef_obs())
+    assert too_far.error is not None and "15-step observation interval" in too_far.error
+    sleep = next(s["function"] for s in toolset.schemas() if s["function"]["name"] == "sleep")
+    assert "at most 0.5)" in sleep["description"]
+    held = toolset.execute(_call("sleep", seconds=60, note="Settling."), _eef_obs())
+    assert held.sleep == 0.5
+    assert held.chunk is not None and len(held.chunk.actions) == 15
+
+
+def test_a_chunk_cap_above_the_playout_cap_keeps_the_playout_cap() -> None:
+    toolset = _eef_toolset(target=False, max_chunk_steps=1000)
+    too_far = toolset.execute(_call("move_by", deltas={"x": 9.0}), _eef_obs())
+    assert too_far.error is not None and "10s playout cap" in too_far.error
