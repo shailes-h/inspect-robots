@@ -1,10 +1,12 @@
 [build-system]
-requires = ["hatchling>=1.18", "hatch-vcs>=0.3", "hatch-fancy-pypi-readme>=24.1"]
+requires = ["hatchling>=1.18", "hatch-fancy-pypi-readme>=24.1"]
 build-backend = "hatchling.build"
 
 [project]
 name = "inspect-robots"
-dynamic = ["version", "readme"]
+# Fixed in this fork so a Git install does not depend on upstream's release tags.
+version = "1.0.0+colosseum"
+dynamic = ["readme"]
 description = "An evaluation framework for VLA (vision-language-action) models across real robots and simulators — the Inspect AI for robotics."
 requires-python = ">=3.11"
 license = "MIT"
@@ -61,16 +63,8 @@ Repository = "https://github.com/robocurve/inspect-robots"
 Issues = "https://github.com/robocurve/inspect-robots/issues"
 
 # ---------------------------------------------------------------------------
-# Build / versioning: single-source the version from git tags via hatch-vcs.
+# Build. Upstream derives the version from Git tags; this fork fixes it above.
 # ---------------------------------------------------------------------------
-[tool.hatch.version]
-source = "vcs"
-
-[tool.hatch.version.raw-options]
-# Before the first tag exists, fall back to a sensible dev version instead of failing.
-version_scheme = "guess-next-dev"
-fallback_version = "0.0.0"
-
 [tool.hatch.build]
 exclude = ["src/inspect_robots/CLAUDE.md"]  # agent docs; not for the wheel/sdist
 

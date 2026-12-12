@@ -33,6 +33,30 @@ If you know [Inspect AI](https://inspect.aisi.org.uk/), this is that for robotic
 
 ---
 
+## Colosseum fork
+
+This branch is upstream `v1.0.0` plus what the RoboColosseum Client and Policy
+Server need:
+
+- `ActionSemantics.agent_eef_target` and `max_chunk_steps`: an absolute
+  end-effector target tool for SO-101, capped at the Router's chunk length.
+- CaP-X with two-arm embodiments, embodiment-side IK and the `kinematics` extra.
+- The [`yam_eef`](plugins/inspect-robots-yam-eef/README.md) embodiment.
+- System prompts that ask for operator notes and a deliberate grasp approach.
+
+Install one commit for every package. Replace `COMMIT_SHA` with the full SHA:
+
+```bash
+REPO=git+https://github.com/supernoooo/inspect-robots.git@COMMIT_SHA
+# Policy Server (add the capx line only for CaP-X models)
+uv pip install "inspect-robots @ $REPO" \
+  "inspect-robots-agent @ $REPO#subdirectory=plugins/inspect-robots-agent" \
+  "inspect-robots-capx[kinematics] @ $REPO#subdirectory=plugins/inspect-robots-capx"
+# Client, for YAM end-effector control
+uv pip install "inspect-robots @ $REPO" \
+  "inspect-robots-yam-eef @ $REPO#subdirectory=plugins/inspect-robots-yam-eef"
+```
+
 ## Install
 
 In a fresh directory (or your existing project), create a virtual environment
