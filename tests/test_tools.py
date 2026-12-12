@@ -1743,7 +1743,7 @@ def test_sleep_rejects_bad_arguments() -> None:
     toolset = build_toolset(_absolute_space(), _absolute_obs_space(), control_hz=10.0)
     observation = Observation(state={"q": np.array([0.0])})
     assert toolset.execute(_tool_call("sleep", {"seconds": 5}), observation).error == (
-        "note is required: describe what you observe and why you wait"
+        "note is required: describe the observation and what follows the wait"
     )
     for bad in (0, -1, "long", True, float("inf"), None):
         result = toolset.execute(_tool_call("sleep", {"seconds": bad, "note": "wait"}), observation)

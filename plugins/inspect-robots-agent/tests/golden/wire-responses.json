@@ -106,7 +106,7 @@
         "parameters": {
           "properties": {
             "note": {
-              "description": "What you observe right now and why waiting is worth the time. Written for the user, in one or two plain sentences.",
+              "description": "Brief operator update. Describe the relevant visible scene or measured robot state and what you will do after this wait, in one or two short sentences.",
               "type": "string"
             },
             "seconds": {
@@ -262,7 +262,7 @@
         "parameters": {
           "properties": {
             "note": {
-              "description": "What you observe right now and why waiting is worth the time. Written for the user, in one or two plain sentences.",
+              "description": "Brief operator update. Describe the relevant visible scene or measured robot state and what you will do after this wait, in one or two short sentences.",
               "type": "string"
             },
             "seconds": {
@@ -444,7 +444,7 @@
         "parameters": {
           "properties": {
             "note": {
-              "description": "What you observe right now and why waiting is worth the time. Written for the user, in one or two plain sentences.",
+              "description": "Brief operator update. Describe the relevant visible scene or measured robot state and what you will do after this wait, in one or two short sentences.",
               "type": "string"
             },
             "seconds": {

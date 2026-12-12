@@ -639,8 +639,9 @@ class ControlTools:
                         "note": {
                             "type": "string",
                             "description": (
-                                "What you observe right now and why waiting is worth the "
-                                "time. Written for the user, in one or two plain sentences."
+                                "Brief operator update. Describe the relevant visible scene or "
+                                "measured robot state and what you will do after this wait, in "
+                                "one or two short sentences."
                             ),
                         },
                     },
@@ -721,7 +722,9 @@ class ControlTools:
         """
         call_note = arguments.get("note")
         if not isinstance(call_note, str) or not call_note.strip():
-            return ToolResult(error="note is required: describe what you observe and why you wait")
+            return ToolResult(
+                error="note is required: describe the observation and what follows the wait"
+            )
         seconds = arguments.get("seconds")
         if (
             isinstance(seconds, bool)
