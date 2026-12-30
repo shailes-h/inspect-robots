@@ -21,6 +21,15 @@ from ._capture import WireCapture
 
 _ANTHROPIC_VERSION = "2023-06-01"
 _FAST_MODE_BETA = "fast-mode-2026-02-01"
+# LOCAL HOTFIX (robocolosseum): Fable/Mythos (every account) and Opus 5.5 (this
+# account is enforced) bind each thinking block to its conversation prefix;
+# image_horizon eviction rewrites old observations, so replayed blocks 400.
+# drop_block lets the API discard them.
+_THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
+
+
+def _binds_thinking_to_prefix(model: str) -> bool:
+    return "fable" in model or "mythos" in model or "opus-5-5" in model or "opus-5-6" in model
 
 #: Applied by ``policy.py`` when the user leaves ``max_output_tokens`` unset.
 #: Lives here so the number has one home, but the policy owns resolution: the
@@ -85,10 +94,15 @@ class AnthropicClient:
         headers = {"anthropic-version": _ANTHROPIC_VERSION}
         if provider.api_key:
             headers["x-api-key"] = provider.api_key
+        # The beta header is what makes POST /v1/messages the beta
+        # endpoint over raw HTTP; there is no separate URL.
+        betas = []
         if speed == "fast":
-            # The beta header is what makes POST /v1/messages the beta
-            # endpoint over raw HTTP; there is no separate URL.
-            headers["anthropic-beta"] = _FAST_MODE_BETA
+            betas.append(_FAST_MODE_BETA)
+        if _binds_thinking_to_prefix(provider.model):
+            betas.append(_THINKING_BINDING_BETA)
+        if betas:
+            headers["anthropic-beta"] = ",".join(betas)
         self._http = httpx.Client(
             base_url=provider.base_url,
             headers=headers,
@@ -125,6 +139,10 @@ class AnthropicClient:
             ),
             "messages": translated,
         }
+        if body["thinking"]["type"] == "adaptive" and _binds_thinking_to_prefix(
+            self._provider.model
+        ):
+            body["thinking"]["block_binding"] = {"prefix_mismatch_behavior": "drop_block"}
         if system is not None:
             body["system"] = [
                 {
